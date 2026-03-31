@@ -1,0 +1,734 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Camera, 
+  Utensils, 
+  User, 
+  ClipboardList, 
+  MessageSquare, 
+  ChevronRight, 
+  Plus, 
+  Send,
+  LogOut,
+  Image as ImageIcon,
+  CheckCircle2,
+  Settings,
+  LayoutDashboard,
+  Flame // Added for calories
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  query, 
+  onSnapshot, 
+  doc, 
+  updateDoc, 
+  orderBy,
+  setDoc,
+  getDoc
+} from 'firebase/firestore';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  onAuthStateChanged,
+  signInWithCustomToken
+} from 'firebase/auth';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'diet-tracker-v1';
+
+// --- API Helper ---
+const apiKey = ""; // Runtime provides this
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [role, setRole] = useState(null); // 'client' or 'nutritionist'
+  const [view, setView] = useState('login');
+  const [meals, setMeals] = useState([]);
+  const [clients, setClients] = useState([]);
+  const [selectedClient, setSelectedClient] = useState(null);
+  const [customMenu, setCustomMenu] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  // Authentication & Initialization
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth failed:", err);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, async (u) => {
+      if (u) {
+        setUser(u);
+        // Check if user role exists
+        const userDoc = await getDoc(doc(db, 'artifacts', appId, 'users', u.uid));
+        if (userDoc.exists()) {
+          setRole(userDoc.data().role);
+          setView(userDoc.data().role === 'nutritionist' ? 'nutri_dashboard' : 'client_home');
+        } else {
+          setView('role_selection');
+        }
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Fetch Data based on role
+  useEffect(() => {
+    if (!user || !role) return;
+
+    let unsub;
+    if (role === 'client') {
+      const q = query(collection(db, 'artifacts', appId, 'public', 'data', 'meals'));
+      unsub = onSnapshot(q, (snapshot) => {
+        const mealData = snapshot.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(m => m.userId === user.uid)
+          .sort((a, b) => b.timestamp - a.timestamp);
+        setMeals(mealData);
+      }, (err) => console.error("Meal stream error:", err));
+
+      // Fetch Menu
+      const menuUnsub = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'menus', user.uid), (doc) => {
+        if (doc.exists()) setCustomMenu(doc.data());
+      });
+      return () => { unsub(); menuUnsub(); };
+    } else {
+      // Nutritionist: Fetch all clients and meals
+      const clientQ = query(collection(db, 'artifacts', appId, 'public', 'data', 'users'));
+      const mealsQ = query(collection(db, 'artifacts', appId, 'public', 'data', 'meals'));
+      
+      const unsubUsers = onSnapshot(clientQ, (snap) => {
+        setClients(snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(u => u.role === 'client'));
+      });
+      const unsubMeals = onSnapshot(mealsQ, (snap) => {
+        setMeals(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.timestamp - a.timestamp));
+      });
+      
+      return () => { unsubUsers(); unsubMeals(); };
+    }
+  }, [user, role]);
+
+  const selectRole = async (selectedRole) => {
+    if (!user) return;
+    setLoading(true);
+    const userData = {
+      uid: user.uid,
+      role: selectedRole,
+      name: selectedRole === 'nutritionist' ? '專業營養師' : `學員 ${user.uid.slice(0, 4)}`,
+      joinedAt: Date.now()
+    };
+    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', user.uid), userData);
+    setRole(selectedRole);
+    setView(selectedRole === 'nutritionist' ? 'nutri_dashboard' : 'client_home');
+    setLoading(false);
+  };
+
+  const uploadMeal = async (imageData, description) => {
+    if (!user) return;
+    setLoading(true);
+    
+    // Advanced Gemini Image Analysis for Calories
+    let aiAnalysis = "AI 分析中...";
+    let estimatedCalories = 0;
+
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          contents: [{
+            parts: [
+              // Prompt specifically asks for a JSON response with calorie estimate
+              { text: "請分析這張食物照片。請以 JSON 格式回應，包含兩個欄位：'calories' (一個整數，代表估計的總熱量大卡) 和 'analysis' (一個簡短的繁體中文描述，包含對食物的分析和健康評價)。如果無法估計，'calories' 請填寫 0，'analysis' 請說明原因。" },
+              { inlineData: { mimeType: "image/png", data: imageData.split(',')[1] } }
+            ]
+          }],
+          generationConfig: {
+            responseMimeType: "application/json"
+          }
+        })
+      });
+      const result = await response.json();
+      const contentText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (contentText) {
+        const resultJson = JSON.parse(contentText);
+        aiAnalysis = resultJson.analysis || "無法辨識內容";
+        estimatedCalories = resultJson.calories || 0;
+      } else {
+        aiAnalysis = "無法辨識內容";
+      }
+
+    } catch (e) {
+      console.error("AI Analysis Error:", e);
+      aiAnalysis = "AI 暫時無法分析，請稍後再試。";
+    }
+
+    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'meals'), {
+      userId: user.uid,
+      userName: `學員 ${user.uid.slice(0, 4)}`,
+      image: imageData,
+      description,
+      aiAnalysis,
+      estimatedCalories, // Store the estimated calories
+      nutriFeedback: "",
+      timestamp: Date.now(),
+      status: 'pending'
+    });
+    setLoading(false);
+    setView('client_home');
+  };
+
+  const submitFeedback = async (mealId, feedback) => {
+    const mealRef = doc(db, 'artifacts', appId, 'public', 'data', 'meals', mealId);
+    await updateDoc(mealRef, {
+      nutriFeedback: feedback,
+      status: 'reviewed'
+    });
+  };
+
+  const saveMenu = async (clientId, menuData) => {
+    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'menus', clientId), {
+      ...menuData,
+      updatedAt: Date.now()
+    });
+    alert('菜單已更新！');
+  };
+
+  // --- Components ---
+
+  // New Color Scheme & Styles based on reference
+  const theme = {
+    primary: 'bg-[#90D26D]', // Light green from image
+    primaryDark: 'bg-[#76b058]',
+    primaryLight: 'bg-[#e8f5e9]',
+    textPrimary: 'text-[#90D26D]',
+    bgMain: 'bg-[#f8fcf8]', // Very light off-white/green tint background
+    cardBg: 'bg-white',
+    cardShadow: 'shadow-[0_4px_20px_-5px_rgba(0,0,0,0.05)]',
+    rounded: 'rounded-[2rem]',
+  };
+
+
+  const RoleSelection = () => (
+    <div className={`flex flex-col items-center justify-center min-h-screen p-6 ${theme.bgMain}`}>
+      <div className={`w-full max-w-md p-8 ${theme.cardBg} ${theme.rounded} ${theme.cardShadow} text-center`}>
+        <Utensils className={`w-16 h-16 ${theme.textPrimary} mx-auto mb-4`} />
+        <h1 className="text-2xl font-bold text-gray-800 mb-2">歡迎來到 輕盈助手</h1>
+        <p className="text-gray-500 mb-8">請選擇您的身份以開始使用</p>
+        <div className="space-y-4">
+          <button 
+            onClick={() => selectRole('client')}
+            className={`w-full p-4 border-2 border-[#90D26D] ${theme.rounded} flex items-center justify-between hover:${theme.primaryLight} transition`}
+          >
+            <div className="text-left">
+              <div className={`font-bold ${theme.textPrimary} text-lg`}>我是學員</div>
+              <div className="text-sm text-[#90D26D]">紀錄日常飲食、獲取建議</div>
+            </div>
+            <ChevronRight className={theme.textPrimary} />
+          </button>
+          <button 
+            onClick={() => selectRole('nutritionist')}
+            className={`w-full p-4 border-2 border-blue-400 ${theme.rounded} flex items-center justify-between hover:bg-blue-50 transition`}
+          >
+            <div className="text-left">
+              <div className="font-bold text-blue-500 text-lg">我是營養師</div>
+              <div className="text-sm text-blue-400">管理學員紀錄、制定菜單</div>
+            </div>
+            <ChevronRight className="text-blue-400" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  const ClientHome = () => {
+    const [isUploading, setIsUploading] = useState(false);
+    const [tempImg, setTempImg] = useState(null);
+    const [desc, setDesc] = useState('');
+    const fileInputRef = useRef();
+
+    const handleFileChange = (e) => {
+      const file = e.target.files[0];
+      if (file) {
+        const reader = new FileReader();
+        reader.onload = (e) => setTempImg(e.target.result);
+        reader.readAsDataURL(file);
+      }
+    };
+
+    // Calculate total calories for today
+    const today = new Date().setHours(0, 0, 0, 0);
+    const todaysMeals = meals.filter(meal => meal.timestamp >= today);
+    const totalCalories = todaysMeals.reduce((sum, meal) => sum + (meal.estimatedCalories || 0), 0);
+
+
+    if (isUploading) {
+      return (
+        <div className={`p-6 ${theme.bgMain} min-h-screen`}>
+          <div className="flex items-center mb-6">
+            <button onClick={() => setIsUploading(false)} className="mr-4 text-gray-600 font-bold">← 返回</button>
+            <h2 className="text-xl font-bold">紀錄今日飲食</h2>
+          </div>
+          <div className="space-y-6">
+            <div 
+              onClick={() => fileInputRef.current.click()}
+              className={`w-full aspect-square ${theme.cardBg} ${theme.rounded} flex flex-col items-center justify-center border-2 border-dashed border-gray-300 overflow-hidden relative ${theme.cardShadow}`}
+            >
+              {tempImg ? (
+                <img src={tempImg} className="w-full h-full object-cover" alt="Preview" />
+              ) : (
+                <>
+                  <Camera className="w-12 h-12 text-gray-400 mb-2" />
+                  <p className="text-gray-400">點擊拍照或上傳圖片</p>
+                </>
+              )}
+              <input type="file" hidden ref={fileInputRef} onChange={handleFileChange} accept="image/*" />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-2">補充說明 (可選)</label>
+              <textarea 
+                className={`w-full p-4 border ${theme.rounded} h-24 ${theme.bgMain} focus:ring-2 focus:ring-[#90D26D] outline-none resize-none`}
+                placeholder="例如：這是我的午餐..."
+                value={desc}
+                onChange={(e) => setDesc(e.target.value)}
+              />
+            </div>
+            <button 
+              disabled={!tempImg || loading}
+              onClick={() => uploadMeal(tempImg, desc)}
+              className={`w-full py-4 ${theme.rounded} font-bold text-white shadow-lg transition ${tempImg && !loading ? `${theme.primary} hover:${theme.primaryDark}` : 'bg-gray-300'}`}
+            >
+              {loading ? "AI 分析中..." : "確認送出，開始分析"}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className={`pb-24 ${theme.bgMain} min-h-screen`}>
+        {/* Header Section */}
+        <div className={`p-6 ${theme.bgMain}`}>
+          <div className="flex justify-between items-center mb-6">
+            <div>
+              <p className="text-sm text-gray-500">哈囉,</p>
+              <h1 className="text-2xl font-bold text-gray-800">{user?.uid.slice(0, 4)}!</h1>
+            </div>
+            <button onClick={() => setView('role_selection')} className={`p-2 ${theme.cardBg} ${theme.rounded} ${theme.cardShadow}`}>
+              <Settings className="w-5 h-5 text-gray-600" />
+            </button>
+          </div>
+          
+          {/* Today's Summary Card - Based on Reference */}
+          <div className={`${theme.primary} p-6 ${theme.rounded} text-white shadow-lg mb-8 relative overflow-hidden`}>
+            <div className="absolute top-0 right-0 -mt-4 -mr-4 bg-white opacity-10 w-32 h-32 rounded-full"></div>
+             <div className="absolute bottom-0 left-0 -mb-8 -ml-4 bg-white opacity-10 w-40 h-40 rounded-full"></div>
+            <h2 className="text-lg font-bold mb-1 relative z-10">今日概況</h2>
+            <div className="flex items-center justify-between relative z-10">
+                <div>
+                    <div className="text-3xl font-bold">{totalCalories}</div>
+                    <div className="text-sm opacity-80">已攝取卡路里 (AI 估算)</div>
+                </div>
+                <div className="bg-white/20 p-3 rounded-full">
+                    <Flame className="w-6 h-6" />
+                </div>
+            </div>
+            <div className="flex gap-4 mt-6 relative z-10">
+                <div className="bg-white/20 px-4 py-2 rounded-full text-sm flex items-center gap-2">
+                    <Utensils className="w-4 h-4" /> {todaysMeals.length} 餐
+                </div>
+                <div className="bg-white/20 px-4 py-2 rounded-full text-sm flex items-center gap-2">
+                    <MessageSquare className="w-4 h-4" /> {meals.filter(m => m.status === 'pending').length} 待回覆
+                </div>
+            </div>
+          </div>
+
+          {/* Meals Section */}
+          <div>
+            <div className="flex justify-between items-center mb-4">
+              <h3 className="font-bold text-gray-800 text-lg">飲食紀錄</h3>
+            </div>
+
+            <div className="space-y-4">
+              {meals.map(meal => (
+                <div key={meal.id} className={`${theme.cardBg} p-4 ${theme.rounded} ${theme.cardShadow} flex gap-4`}>
+                  <div className="w-24 h-24 bg-gray-100 rounded-xl flex-shrink-0 overflow-hidden">
+                    <img src={meal.image} className="w-full h-full object-cover" />
+                  </div>
+                  <div className="flex-1 min-w-0 flex flex-col justify-between py-1">
+                    <div>
+                        <div className="flex justify-between items-start mb-1">
+                        <span className="text-xs text-gray-400">{new Date(meal.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                        {meal.estimatedCalories > 0 && (
+                            <span className={`flex items-center gap-1 text-xs font-bold ${theme.textPrimary}`}>
+                                <Flame className="w-3 h-3" /> {meal.estimatedCalories} kcal
+                            </span>
+                        )}
+                        </div>
+                        <p className="text-sm font-medium text-gray-800 truncate mb-1">{meal.description || meal.aiAnalysis?.split('，')[0] || "無描述"}</p>
+                    </div>
+                    
+                    <div>
+                        {meal.nutriFeedback ? (
+                        <div className={`${theme.primaryLight} p-2 rounded-xl text-xs ${theme.textPrimary} flex gap-2 items-start`}>
+                            <MessageSquare className="w-3 h-3 mt-0.5 flex-shrink-0" />
+                            <p className="line-clamp-2">{meal.nutriFeedback}</p>
+                        </div>
+                        ) : (
+                        <div className="flex justify-between items-center mt-2">
+                            <span className={`px-2 py-1 rounded-full text-[10px] font-bold uppercase bg-orange-100 text-orange-600`}>
+                            等待營養師回覆
+                            </span>
+                        </div>
+                        )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+              {meals.length === 0 && (
+                <div className="text-center py-12 text-gray-400">
+                  <Utensils className="w-12 h-12 mx-auto mb-2 opacity-20" />
+                  <p>還沒有紀錄喔，開始第一餐吧！</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Floating Action Button - Upload */}
+        <button 
+          onClick={() => setIsUploading(true)}
+          className={`fixed bottom-24 right-6 w-16 h-16 ${theme.primary} text-white rounded-full shadow-2xl flex items-center justify-center hover:scale-105 active:scale-95 transition-transform`}
+        >
+          <Plus className="w-8 h-8" />
+        </button>
+
+        {/* Bottom Nav - Styled */}
+        <div className={`fixed bottom-0 left-0 right-0 ${theme.cardBg} border-t border-gray-100 flex justify-around p-4 ${theme.cardShadow} rounded-t-[2rem]`}>
+          <button className={`flex flex-col items-center gap-1 ${theme.textPrimary}`}>
+            <LayoutDashboard className="w-6 h-6" />
+            <span className="text-[10px] font-bold">紀錄</span>
+          </button>
+          <button onClick={() => setView('client_menu')} className="flex flex-col items-center gap-1 text-gray-400 hover:text-gray-600">
+            <ClipboardList className="w-6 h-6" />
+            <span className="text-[10px] font-bold">菜單</span>
+          </button>
+          <button className="flex flex-col items-center gap-1 text-gray-400 hover:text-gray-600">
+            <User className="w-6 h-6" />
+            <span className="text-[10px] font-bold">個人</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const ClientMenu = () => (
+    <div className={`p-6 ${theme.bgMain} min-h-screen pb-24`}>
+      <div className="flex items-center mb-6">
+        <button onClick={() => setView('client_home')} className="mr-4 text-gray-600 font-bold">← 返回</button>
+        <h1 className="text-xl font-bold text-gray-800">我的專屬菜單</h1>
+      </div>
+      
+      {customMenu ? (
+        <div className="space-y-6">
+          {/* Target Card - Styled */}
+          <div className={`${theme.primary} p-6 ${theme.rounded} text-white shadow-lg relative overflow-hidden`}>
+            <div className="absolute top-0 right-0 -mt-8 -mr-8 bg-white opacity-10 w-32 h-32 rounded-full"></div>
+            <h2 className="text-sm opacity-80 mb-1">本週目標</h2>
+            <h1 className="text-2xl font-bold">{customMenu.target || "穩定減脂"}</h1>
+            <p className="text-xs opacity-60 mt-4">更新日期：{new Date(customMenu.updatedAt).toLocaleDateString()}</p>
+          </div>
+          
+          {/* Macros Card - Styled */}
+          <div className={`${theme.cardBg} ${theme.rounded} p-6 ${theme.cardShadow}`}>
+            <h3 className={`font-bold ${theme.textPrimary} mb-4 flex items-center gap-2 text-lg`}>
+              <CheckCircle2 className="w-5 h-5" /> 營養素目標
+            </h3>
+            <div className="grid grid-cols-3 gap-4">
+              <div className={`text-center p-4 ${theme.bgMain} rounded-2xl`}>
+                <div className="text-xs text-gray-400 mb-1">碳水化合物</div>
+                <div className="font-bold text-gray-800 text-xl">{customMenu.carb}<span className="text-sm">%</span></div>
+              </div>
+              <div className={`text-center p-4 ${theme.bgMain} rounded-2xl`}>
+                <div className="text-xs text-gray-400 mb-1">蛋白質</div>
+                <div className="font-bold text-gray-800 text-xl">{customMenu.protein}<span className="text-sm">%</span></div>
+              </div>
+              <div className={`text-center p-4 ${theme.bgMain} rounded-2xl`}>
+                <div className="text-xs text-gray-400 mb-1">脂肪</div>
+                <div className="font-bold text-gray-800 text-xl">{customMenu.fat}<span className="text-sm">%</span></div>
+              </div>
+            </div>
+          </div>
+            
+          {/* Notes Card - Styled */}
+          <div className={`${theme.cardBg} ${theme.rounded} p-6 ${theme.cardShadow}`}>
+            <h3 className={`font-bold ${theme.textPrimary} mb-4 flex items-center gap-2 text-lg`}>
+                <MessageSquare className="w-5 h-5" /> 營養師囑咐
+            </h3>
+            <div className={`${theme.primaryLight} p-4 rounded-2xl`}>
+                <p className="text-gray-700 text-sm leading-relaxed">{customMenu.notes}</p>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className={`${theme.cardBg} ${theme.rounded} p-12 text-center ${theme.cardShadow}`}>
+          <ClipboardList className="w-16 h-16 text-gray-200 mx-auto mb-4" />
+          <p className="text-gray-500 font-medium">營養師正在為您量身打造菜單中...</p>
+        </div>
+      )}
+      {/* Bottom Nav - Styled (Consistent) */}
+      <div className={`fixed bottom-0 left-0 right-0 ${theme.cardBg} border-t border-gray-100 flex justify-around p-4 ${theme.cardShadow} rounded-t-[2rem]`}>
+          <button onClick={() => setView('client_home')} className="flex flex-col items-center gap-1 text-gray-400 hover:text-gray-600">
+            <LayoutDashboard className="w-6 h-6" />
+            <span className="text-[10px] font-bold">紀錄</span>
+          </button>
+          <button className={`flex flex-col items-center gap-1 ${theme.textPrimary}`}>
+            <ClipboardList className="w-6 h-6" />
+            <span className="text-[10px] font-bold">菜單</span>
+          </button>
+          <button className="flex flex-col items-center gap-1 text-gray-400 hover:text-gray-600">
+            <User className="w-6 h-6" />
+            <span className="text-[10px] font-bold">個人</span>
+          </button>
+        </div>
+    </div>
+  );
+
+  const NutriDashboard = () => {
+    const [filter, setFilter] = useState('all');
+    
+    const filteredMeals = filter === 'pending' ? meals.filter(m => m.status === 'pending') : meals;
+
+    return (
+      <div className="bg-gray-50 min-h-screen">
+        <header className="bg-white p-6 border-b flex justify-between items-center sticky top-0 z-10">
+          <div>
+            <h1 className="text-xl font-bold text-blue-800">營養師後台</h1>
+            <p className="text-xs text-gray-400">管理 {clients.length} 位學員</p>
+          </div>
+          <button onClick={() => setView('role_selection')} className="p-2 text-gray-400 hover:text-gray-600">
+            <LogOut className="w-5 h-5" />
+          </button>
+        </header>
+
+        <div className="p-6">
+          <div className="flex gap-2 mb-6 overflow-x-auto pb-2">
+            <button onClick={() => setFilter('all')} className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap ${filter === 'all' ? 'bg-blue-600 text-white shadow-md' : 'bg-white text-gray-600 border'}`}>全部紀錄</button>
+            <button onClick={() => setFilter('pending')} className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap ${filter === 'pending' ? 'bg-orange-500 text-white shadow-md' : 'bg-white text-gray-600 border'}`}>待審核 ({meals.filter(m => m.status === 'pending').length})</button>
+          </div>
+
+          <div className="grid gap-6">
+            <section>
+              <h3 className="font-bold text-gray-800 mb-4 flex items-center gap-2">
+                <Utensils className="w-5 h-5 text-blue-600" /> 近期動態
+              </h3>
+              <div className="space-y-4">
+                {filteredMeals.map(meal => (
+                  <div key={meal.id} className="bg-white p-5 rounded-2xl shadow-sm border hover:border-blue-300 transition cursor-pointer" onClick={() => setSelectedClient(meal)}>
+                    <div className="flex gap-4">
+                      <div className="w-24 h-24 bg-gray-100 rounded-xl overflow-hidden flex-shrink-0">
+                        <img src={meal.image} className="w-full h-full object-cover" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex justify-between items-start mb-2">
+                          <span className="font-bold text-blue-700">{meal.userName}</span>
+                          <span className="text-[10px] text-gray-400">{new Date(meal.timestamp).toLocaleString()}</span>
+                        </div>
+                        <p className="text-sm text-gray-600 line-clamp-2 mb-2">{meal.description || "學員未填寫描述"}</p>
+                        
+                        {/* Show AI Calorie Estimate for Nutritionist */}
+                        {meal.estimatedCalories > 0 && (
+                            <div className="flex items-center gap-1 text-xs font-bold text-blue-600 mb-2">
+                                <Flame className="w-3 h-3" /> AI 估算: {meal.estimatedCalories} kcal
+                            </div>
+                        )}
+
+                        <div className="flex gap-2">
+                          {meal.status === 'reviewed' ? (
+                            <span className="text-[10px] bg-green-100 text-green-700 px-2 py-0.5 rounded-full">已回覆</span>
+                          ) : (
+                            <span className="text-[10px] bg-orange-100 text-orange-700 px-2 py-0.5 rounded-full">等待點評</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
+        </div>
+
+        {/* Meal Detail Modal */}
+        {selectedClient && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div className="bg-white w-full max-w-2xl sm:rounded-3xl max-h-[90vh] overflow-y-auto p-6 animate-in slide-in-from-bottom duration-300">
+              <div className="flex justify-between items-center mb-6">
+                <h2 className="text-xl font-bold">點評 {selectedClient.userName} 的飲食</h2>
+                <button onClick={() => setSelectedClient(null)} className="p-2 hover:bg-gray-100 rounded-full">✕</button>
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-6">
+                <div>
+                  <img src={selectedClient.image} className="w-full aspect-video object-cover rounded-2xl mb-4 shadow-md" />
+                  <div className="bg-blue-50 p-4 rounded-2xl border border-blue-100">
+                    <h4 className="text-xs font-bold text-blue-600 uppercase mb-2 flex items-center gap-1">
+                        <Flame className="w-3 h-3" /> AI 輔助分析
+                    </h4>
+                    {selectedClient.estimatedCalories > 0 && (
+                        <p className="text-lg font-bold text-blue-800 mb-2">估算熱量: {selectedClient.estimatedCalories} kcal</p>
+                    )}
+                    <p className="text-sm text-gray-700 whitespace-pre-wrap">{selectedClient.aiAnalysis}</p>
+                  </div>
+                </div>
+                
+                <div className="flex flex-col h-full">
+                  <div className="flex-1 space-y-4">
+                    <div>
+                      <h4 className="text-xs font-bold text-gray-400 uppercase mb-2">學員說明</h4>
+                      <p className="text-gray-800">{selectedClient.description || "無說明"}</p>
+                    </div>
+                    <hr />
+                    <div className="flex-1">
+                      <h4 className="text-xs font-bold text-blue-600 uppercase mb-2">專業營養回覆</h4>
+                      <textarea 
+                        className="w-full p-4 border-2 border-blue-100 rounded-2xl h-48 focus:border-blue-500 outline-none transition resize-none"
+                        placeholder="請輸入專業建議..."
+                        defaultValue={selectedClient.nutriFeedback}
+                        id="feedbackText"
+                      />
+                    </div>
+                  </div>
+                  <div className="mt-6 flex gap-3">
+                    <button 
+                      onClick={() => {
+                        const fb = document.getElementById('feedbackText').value;
+                        submitFeedback(selectedClient.id, fb);
+                        setSelectedClient(null);
+                      }}
+                      className="flex-1 bg-blue-600 text-white py-4 rounded-2xl font-bold flex items-center justify-center gap-2 hover:bg-blue-700 transition"
+                    >
+                      <Send className="w-5 h-5" /> 送出點評
+                    </button>
+                    <button 
+                      onClick={() => setView('nutri_menu_editor')}
+                      className="p-4 border-2 border-blue-600 text-blue-600 rounded-2xl hover:bg-blue-50 transition"
+                      title="設置客製化菜單"
+                    >
+                      <ClipboardList className="w-6 h-6" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const NutriMenuEditor = () => {
+    const [targetClient, setTargetClient] = useState(clients[0]?.id || '');
+    const [menuData, setMenuData] = useState({ carb: 40, protein: 30, fat: 30, notes: '', target: '減脂增肌' });
+
+    return (
+      <div className="p-6 bg-white min-h-screen">
+        <div className="flex items-center justify-between mb-8">
+          <div className="flex items-center">
+            <button onClick={() => setView('nutri_dashboard')} className="mr-4 text-gray-600 font-bold text-xl">←</button>
+            <h1 className="text-2xl font-bold">客製化菜單編輯器</h1>
+          </div>
+          <button 
+            onClick={() => { saveMenu(targetClient, menuData); setView('nutri_dashboard'); }}
+            className="bg-blue-600 text-white px-6 py-2 rounded-xl font-bold transition hover:bg-blue-700"
+          >
+            儲存發佈
+          </button>
+        </div>
+
+        <div className="max-w-xl mx-auto space-y-8">
+          <div className="space-y-4">
+            <label className="block text-sm font-bold text-gray-500">選擇學員</label>
+            <select 
+              className="w-full p-4 border rounded-xl bg-gray-50 focus:ring-2 focus:ring-blue-500 outline-none"
+              value={targetClient}
+              onChange={(e) => setTargetClient(e.target.value)}
+            >
+              {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </div>
+
+          <div className="space-y-4">
+            <label className="block text-sm font-bold text-gray-500">本階段目標</label>
+            <input 
+              className="w-full p-4 border rounded-xl bg-gray-50 focus:ring-2 focus:ring-blue-500 outline-none"
+              placeholder="例如：生酮過渡期、穩定減脂期"
+              value={menuData.target}
+              onChange={e => setMenuData({...menuData, target: e.target.value})}
+            />
+          </div>
+
+          <div className="grid grid-cols-3 gap-6">
+            <div>
+              <label className="block text-xs font-bold text-gray-400 mb-2 uppercase">碳水 %</label>
+              <input type="number" className="w-full p-4 border rounded-xl text-center font-bold focus:ring-2 focus:ring-blue-500 outline-none" value={menuData.carb} onChange={e => setMenuData({...menuData, carb: e.target.value})} />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-gray-400 mb-2 uppercase">蛋白 %</label>
+              <input type="number" className="w-full p-4 border rounded-xl text-center font-bold focus:ring-2 focus:ring-blue-500 outline-none" value={menuData.protein} onChange={e => setMenuData({...menuData, protein: e.target.value})} />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-gray-400 mb-2 uppercase">脂肪 %</label>
+              <input type="number" className="w-full p-4 border rounded-xl text-center font-bold focus:ring-2 focus:ring-blue-500 outline-none" value={menuData.fat} onChange={e => setMenuData({...menuData, fat: e.target.value})} />
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <label className="block text-sm font-bold text-gray-500">專業飲食囑咐</label>
+            <textarea 
+              className="w-full p-4 border rounded-xl h-48 bg-gray-50 focus:ring-2 focus:ring-blue-500 outline-none resize-none"
+              placeholder="請詳細列出學員應注意的食物清單、烹飪方式、運動配合等..."
+              value={menuData.notes}
+              onChange={e => setMenuData({...menuData, notes: e.target.value})}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // --- Main Router ---
+  const renderView = () => {
+    switch (view) {
+      case 'role_selection': return <RoleSelection />;
+      case 'client_home': return <ClientHome />;
+      case 'client_menu': return <ClientMenu />;
+      case 'nutri_dashboard': return <NutriDashboard />;
+      case 'nutri_menu_editor': return <NutriMenuEditor />;
+      default: return (
+        <div className={`flex items-center justify-center h-screen ${theme.bgMain}`}>
+          <div className={`${theme.textPrimary} animate-pulse font-bold text-xl`}>輕盈助手 載入中...</div>
+        </div>
+      );
+    }
+  };
+
+  return (
+    <div className={`max-w-md mx-auto min-h-screen ${theme.bgMain} shadow-2xl overflow-hidden relative`}>
+      {renderView()}
+    </div>
+  );
+}
